@@ -1,0 +1,33 @@
+name: Supabase migration privilege test
+on:
+  push:
+    branches:
+      - security/revoke-public-rls-function-execute-2026-12-03
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start PostgreSQL
+        run: |
+          docker run --name supabase-security-test -e POSTGRES_PASSWORD=postgres -d postgres:16
+          for i in $(seq 1 30); do
+            if docker exec supabase-security-test pg_isready -U postgres; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Create representative Supabase function and grants
+        run: |
+          docker exec supabase-security-test psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role;"
+          docker exec supabase-security-test psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE FUNCTION public.rls_auto_enable() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER AS \$\$ BEGIN RETURN; END; \$\$;"
+          docker exec supabase-security-test psql -U postgres -v ON_ERROR_STOP=1 -c "GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated, service_role;"
+      - name: Apply migration
+        run: docker exec -i supabase-security-test psql -U postgres -v ON_ERROR_STOP=1 < supabase/migrations/20261203000100_revoke_public_rls_function_execute.sql
+      - name: Assert application roles cannot execute the function
+        run: |
+          result=$(docker exec supabase-security-test psql -U postgres -Atc "SELECT bool_and(NOT has_function_privilege(role_name, 'public.rls_auto_enable()', 'EXECUTE')) FROM unnest(ARRAY['anon','authenticated','service_role']) AS role_name;")
+          test "$result" = "t"
